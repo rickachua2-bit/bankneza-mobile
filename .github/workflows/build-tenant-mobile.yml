@@ -229,8 +229,9 @@ jobs:
           cd ios
           pod install --repo-update || pod install
           WORKSPACE=$(find . -maxdepth 1 -name "*.xcworkspace" | head -n 1)
-          SCHEME=$(xcodebuild -list -workspace "$WORKSPACE" | awk '/Schemes:/{flag=1; next} flag {gsub(/^[ \t]+|[ \t]+$/, ""); if (length($0) > 0) {print $0; exit}}')
-          echo "Building iOS workspace=$WORKSPACE scheme=$SCHEME"
+          PROJECT=$(find . -maxdepth 1 -name "*.xcodeproj" | head -n 1)
+          SCHEME=$(xcodebuild -list -project "$PROJECT" | awk '/Schemes:/{flag=1; next} flag {gsub(/^[ \t]+|[ \t]+$/, ""); if (length($0) > 0) {print $0; exit}}')
+          echo "Building iOS workspace=$WORKSPACE project=$PROJECT scheme=$SCHEME"
           xcodebuild \
             -workspace "$WORKSPACE" \
             -scheme "$SCHEME" \
