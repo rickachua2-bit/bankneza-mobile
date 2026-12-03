@@ -55,7 +55,8 @@ on:
         type: string
 
 jobs:
-  build:
+  build-android:
+    if: inputs.platform == 'ANDROID_APK' || inputs.platform == 'ANDROID_AAB' || inputs.platform == 'BOTH'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -67,21 +68,13 @@ jobs:
           cache: 'npm'
 
       - uses: actions/setup-java@v4
-        if: inputs.platform == 'ANDROID_APK' || inputs.platform == 'ANDROID_AAB'
         with:
           distribution: temurin
           java-version: 17
 
       - uses: gradle/actions/setup-gradle@v4
-        if: inputs.platform == 'ANDROID_APK' || inputs.platform == 'ANDROID_AAB'
         with:
           cache-read-only: false
-
-      - uses: expo/expo-github-action@v8
-        if: inputs.platform != 'ANDROID_APK' && inputs.platform != 'ANDROID_AAB'
-        with:
-          eas-version: latest
-          token: ${{ secrets.EXPO_TOKEN }}
 
       - name: Install dependencies
         run: npm install --legacy-peer-deps
@@ -121,7 +114,6 @@ jobs:
 
       - name: Build Android APK / AAB Directly (Zero Queue)
         id: android_local
-        if: inputs.platform == 'ANDROID_APK' || inputs.platform == 'ANDROID_AAB'
         env:
           TENANT_SLUG: ${{ inputs.tenantSlug }}
           APP_NAME: ${{ inputs.appName }}
@@ -136,7 +128,7 @@ jobs:
         run: |
           npx expo prebuild --platform android --clean --no-install
           mkdir -p android/app/src/main/assets/fonts
-          find node_modules -name "Ionicons.ttf" -exec cp {} android/app/src/main/assets/fonts/ \; 2>/dev/null || true
+          cp node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/Fonts/*.ttf android/app/src/main/assets/fonts/ 2>/dev/null || true
           sed -i 's/1\.9\.24/1.9.25/g' android/build.gradle android/gradle.properties 2>/dev/null || true
           sed -i "s/kotlin-gradle-plugin')/kotlin-gradle-plugin:1.9.25')/g" android/build.gradle
           sed -i 's/kotlin-gradle-plugin")/kotlin-gradle-plugin:1.9.25")/g' android/build.gradle
@@ -152,7 +144,7 @@ jobs:
             ARTIFACT_FILE=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
             EXT="apk"
           fi
-          echo "Built artifact: $ARTIFACT_FILE"
+          echo "Built Android artifact: $ARTIFACT_FILE"
           UPLOAD_URL="${{ inputs.callbackUrl }}"
           UPLOAD_URL="${UPLOAD_URL%/callback}/upload-artifact?ext=${EXT}"
           RESP=$(curl -fsSL -X POST "$UPLOAD_URL" \
@@ -163,9 +155,64 @@ jobs:
           ARTIFACT_URL=$(echo "$RESP" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d?.data?.artifactUrl || '');")
           echo "artifact_url=$ARTIFACT_URL" >> "$GITHUB_OUTPUT"
 
-      - name: Run EAS Cloud Build (iOS / Combined)
-        id: eas
-        if: inputs.platform != 'ANDROID_APK' && inputs.platform != 'ANDROID_AAB'
+      - name: Report Android Build Failure
+        if: failure() || steps.android_local.outputs.artifact_url == ''
+        run: |
+          curl -s -X POST "${{ inputs.callbackUrl }}" \
+            -H "Content-Type: application/json" \
+            -H "X-Build-Secret: ${{ secrets.MOBILE_BUILD_CALLBACK_SECRET }}" \
+            -d '{"status":"FAILED","buildLog":"Android native build failed cleanly before upload."}'
+
+  build-ios:
+    if: inputs.platform == 'IOS_IPA' || inputs.platform == 'BOTH'
+    runs-on: macos-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Prepare Branded Icon & Splash
+        env:
+          LOGO_URL: ${{ inputs.logoUrl }}
+          SPLASH_URL: ${{ inputs.splashUrl }}
+          PRIMARY_COLOR: ${{ inputs.primaryColor }}
+        run: |
+          mkdir -p assets
+          if [ -n "$LOGO_URL" ]; then
+            curl -fsSL "$LOGO_URL" -o assets/raw_icon || true
+          fi
+          if [ -n "$SPLASH_URL" ]; then
+            curl -fsSL "$SPLASH_URL" -o assets/raw_splash || cp assets/raw_icon assets/raw_splash 2>/dev/null || true
+          else
+            cp assets/raw_icon assets/raw_splash 2>/dev/null || true
+          fi
+          node -e '
+            const fs = require("fs");
+            (async () => {
+              let sharp;
+              try { sharp = require("sharp"); } catch {}
+              if (sharp && fs.existsSync("assets/raw_icon")) {
+                await sharp("assets/raw_icon").resize(1024, 1024, { fit: "contain", background: process.env.PRIMARY_COLOR || "#001C71" }).png().toFile("assets/icon.png").catch(() => {});
+              } else if (fs.existsSync("assets/raw_icon")) {
+                fs.copyFileSync("assets/raw_icon", "assets/icon.png");
+              }
+              if (sharp && fs.existsSync("assets/raw_splash")) {
+                await sharp("assets/raw_splash").resize(1024, 1024, { fit: "contain", background: process.env.PRIMARY_COLOR || "#001C71" }).png().toFile("assets/splash.png").catch(() => {});
+              } else if (fs.existsSync("assets/raw_splash")) {
+                fs.copyFileSync("assets/raw_splash", "assets/splash.png");
+              }
+            })();
+          '
+
+      - name: Build Native iOS IPA Directly on macOS Xcode Runner (Zero EAS Queue)
+        id: ios_local
         env:
           TENANT_SLUG: ${{ inputs.tenantSlug }}
           APP_NAME: ${{ inputs.appName }}
@@ -178,23 +225,45 @@ jobs:
           API_BASE_URL: ${{ inputs.apiBaseUrl }}
           EXPO_PROJECT_ID: ${{ secrets.EXPO_PROJECT_ID }}
         run: |
-          if [ "${{ inputs.platform }}" = "IOS_IPA" ]; then
-            OUT=$(eas build --platform ios --profile production --non-interactive --json)
-          else
-            OUT=$(eas build --platform all --profile production --non-interactive --json)
-          fi
-          ARTIFACT_URL=$(echo "$OUT" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); const item=Array.isArray(d)?d[0]:d; console.log(item?.artifacts?.buildUrl || item?.buildUrl || '');")
+          npx expo prebuild --platform ios --clean --no-install
+          cd ios
+          pod install --repo-update || pod install
+          WORKSPACE=$(find . -maxdepth 1 -name "*.xcworkspace" | head -n 1)
+          SCHEME=$(xcodebuild -list -workspace "$WORKSPACE" | awk '/Schemes:/{flag=1; next} flag {gsub(/^[ \t]+|[ \t]+$/, ""); if (length($0) > 0) {print $0; exit}}')
+          echo "Building iOS workspace=$WORKSPACE scheme=$SCHEME"
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            archive \
+            -archivePath "$PWD/build/BanknezaApp.xcarchive"
+          mkdir -p "$PWD/build/Payload"
+          APP_DIR=$(find "$PWD/build/BanknezaApp.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+          cp -R "$APP_DIR" "$PWD/build/Payload/"
+          cd "$PWD/build"
+          zip -qry app-release.ipa Payload
+          ls -lh app-release.ipa
+          UPLOAD_URL="${{ inputs.callbackUrl }}"
+          UPLOAD_URL="${UPLOAD_URL%/callback}/upload-artifact?ext=ipa"
+          RESP=$(curl -fsSL -X POST "$UPLOAD_URL" \
+            -H "Content-Type: application/octet-stream" \
+            -H "X-Build-Secret: ${{ secrets.MOBILE_BUILD_CALLBACK_SECRET }}" \
+            -H "X-Build-Note: Native iOS IPA compiled on Xcode (Sign with Apple Developer cert or Sideloadly/AltStore)" \
+            --data-binary "@app-release.ipa")
+          echo "Upload response: $RESP"
+          ARTIFACT_URL=$(echo "$RESP" | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d?.data?.artifactUrl || '');")
           echo "artifact_url=$ARTIFACT_URL" >> "$GITHUB_OUTPUT"
 
-      - name: Notify Bankneza Mobile Factory
-        if: always()
+      - name: Report iOS Build Failure
+        if: failure() || steps.ios_local.outputs.artifact_url == ''
         run: |
-          ARTIFACT_URL="${{ steps.android_local.outputs.artifact_url || steps.eas.outputs.artifact_url }}"
-          STATUS="COMPLETED"
-          if [ "${{ job.status }}" != "success" ] || [ -z "$ARTIFACT_URL" ]; then
-            STATUS="FAILED"
-          fi
           curl -s -X POST "${{ inputs.callbackUrl }}" \
             -H "Content-Type: application/json" \
             -H "X-Build-Secret: ${{ secrets.MOBILE_BUILD_CALLBACK_SECRET }}" \
-            -d "{\"status\":\"$STATUS\",\"artifactUrl\":\"$ARTIFACT_URL\"}"
+            -d '{"status":"FAILED","buildLog":"Native iOS Xcode archive/packaging failed before upload."}'
