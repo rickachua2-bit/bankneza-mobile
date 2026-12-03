@@ -31,8 +31,9 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     ios: {
       supportsTablet: false,
       bundleIdentifier: iosBundleId,
-      buildNumber,
+      buildNumber: String(parseInt(buildNumber, 10) || 1),
       infoPlist: {
+        ITSAppUsesNonExemptEncryption: false,
         NSFaceIDUsageDescription: `Use Face ID to authorize ${appName} logins and transfers.`,
       },
     },
@@ -45,7 +46,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       },
       permissions: ['USE_BIOMETRIC', 'USE_FINGERPRINT'],
     },
-    plugins: ['expo-secure-store', 'expo-local-authentication', 'expo-notifications', 'expo-font'],
+    plugins: ['expo-secure-store', 'expo-local-authentication', 'expo-notifications'],
     extra: {
       tenantSlug,
       apiBaseUrl,
